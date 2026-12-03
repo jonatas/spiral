@@ -1410,6 +1410,13 @@ unsafe fn process_query_recursive(query: *mut pg_sys::Query, tz_offset_cache: &m
                                 })
                                 .unwrap_or_default();
 
+                            // 0-based slot of `t` among the base table's columns. The union keeps the
+                            // base table's column order so the query's Vars stay aligned.
+                            let t_pos = base_table_columns
+                                .iter()
+                                .position(|(n, _)| n == "t")
+                                .unwrap_or(0);
+
                             let union_sql = construct_union_sql_hierarchical(
                                 &base_table,
                                 &segments,
@@ -1419,6 +1426,7 @@ unsafe fn process_query_recursive(query: *mut pg_sys::Query, tz_offset_cache: &m
                                 &scope_vals,
                                 &in_vals,
                                 qc_opt.and_then(|qc| qc.z_box.map(|(b, _)| b)),
+                                t_pos,
                             );
 
                             notice!("Spiral: union_sql = {}", union_sql);
@@ -1455,14 +1463,15 @@ unsafe fn process_query_recursive(query: *mut pg_sys::Query, tz_offset_cache: &m
 
                                 let star_attno =
                                     if let Some(pos) = cols.iter().position(|(n, _)| n == "*") {
-                                        // 1-based attno in the union subquery: leading t,
-                                        // then every cols entry before "*" except plain `t`
-                                        // references, which the union builder skips.
+                                        // 1-based attno in the union subquery: every cols entry
+                                        // before "*" except plain `t` references (the union builder
+                                        // skips those), plus `t` itself when it sits before "*".
                                         let emitted_before = cols[..pos]
                                             .iter()
                                             .filter(|(n, agg)| !(n == "t" && agg.is_none()))
                                             .count();
-                                        (emitted_before + 2) as i32
+                                        let t_before = if t_pos <= emitted_before { 1 } else { 0 };
+                                        (emitted_before + t_before + 1) as i32
                                     } else {
                                         0
                                     };
@@ -3655,6 +3664,7 @@ fn construct_union_sql_hierarchical(
     scope_vals: &[(String, String)],
     in_vals: &[(String, Vec<String>)],
     z_box: Option<pg_sys::BOX>,
+    t_pos: usize,
 ) -> String {
     let mut sources: Vec<String> = segments.iter().map(|s| s.source.clone()).collect();
     sources.sort();
@@ -3682,7 +3692,6 @@ fn construct_union_sql_hierarchical(
             std::collections::HashSet::new()
         };
         let mut inner_select = Vec::new();
-        inner_select.push("t::timestamptz".to_string());
         for (col, agg) in cols {
             let orig_type = col_types.get(col).map(|s| s.as_str()).unwrap_or("");
             if let Some(agg_fn) = agg {
@@ -3797,6 +3806,9 @@ fn construct_union_sql_hierarchical(
                 inner_select.push(col_sql);
             }
         }
+        // The outer query still refers to the base table's attribute numbers, so `t` must sit at
+        // the position it has in the base table. Putting it first shifts every column before it.
+        inner_select.insert(t_pos.min(inner_select.len()), "t::timestamptz".to_string());
         let src_segs: Vec<&Segment> = segments.iter().filter(|s| s.source == src).collect();
         if src_segs.is_empty() {
             continue;
