@@ -142,12 +142,15 @@ BEGIN
             END IF;
 
             -- One entry per (scope, bucket) — avoids dirty-range amplification.
+            -- Rows are inserted in key order. Two statements that touch the same keys in a different
+            -- order wait on each other's uncommitted unique entries and deadlock.
             v_sql := 'INSERT INTO spiral.changelog (base_view, scope_values, t_start, t_end) ' ||
                      'SELECT $1, ' || v_json_build || ', bucket, bucket + ' || v_bucket_secs || ' ' ||
                      'FROM (SELECT DISTINCT ' || v_cols_csv || ', ' ||
                      '      (spiral(t::timestamptz) / ' || v_bucket_secs || ') * ' || v_bucket_secs || ' AS bucket ' ||
                      '      FROM (' || v_union_sql || ') sub) sub ' ||
                      'GROUP BY ' || v_cols_csv || ', bucket ' ||
+                     'ORDER BY 2, 3 ' ||
                      'ON CONFLICT (base_view, scope_values, t_start, t_end) DO NOTHING';
 
             EXECUTE v_sql USING v_base_view;
@@ -171,6 +174,7 @@ BEGIN
                      'SELECT DISTINCT $1, ''{}''::jsonb, bucket, bucket + ' || v_bucket_secs || ' ' ||
                      'FROM (SELECT (spiral(t::timestamptz) / ' || v_bucket_secs || ') * ' || v_bucket_secs || ' AS bucket ' ||
                      '      FROM (' || v_union_sql || ') sub) sub ' ||
+                     'ORDER BY 3 ' ||
                      'ON CONFLICT (base_view, scope_values, t_start, t_end) DO NOTHING';
 
             EXECUTE v_sql USING v_base_view;
