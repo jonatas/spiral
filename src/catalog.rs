@@ -341,40 +341,78 @@ pub fn insert_source(
     let _ = Spi::run(&sql);
 }
 
-pub fn unify_changelog_scope(base_view: &str, scope_json: &str) {
-    let safe_bv = base_view.replace("'", "''");
-    let safe_sv = scope_json.replace("'", "''");
+/// Builds the temp table `refreshing_changelog` (the ctids a refresh will delete when it succeeds).
+///
+/// One statement locks every row the refresh will touch, in key order, the same order writers use.
+/// Rows of one scope that overlap or touch are merged into one row; rows that need no merge are
+/// left alone. `extra_condition` is an optional `AND ...` filter on the changelog rows.
+pub fn lock_and_merge_changelog(base_view: &str, extra_condition: &str) {
+    let bv = base_view.replace('\'', "''");
+    let _ = Spi::run("DROP TABLE IF EXISTS refreshing_changelog");
+    let _ = Spi::run(
+        "CREATE TEMP TABLE refreshing_changelog (old_ctid tid, scope_values jsonb, t_start bigint, t_end bigint)",
+    );
     let _ = Spi::run(&format!(
-        "CREATE TEMP TABLE scope_cl_snapshot AS
-         SELECT ctid AS old_ctid, * FROM spiral.changelog
-         WHERE base_view = '{}' AND scope_values = '{}'::jsonb",
-        safe_bv, safe_sv
+        "INSERT INTO refreshing_changelog
+         SELECT ctid, scope_values, t_start, t_end FROM spiral.changelog
+         WHERE base_view = '{}' {}
+         ORDER BY scope_values, t_start, t_end FOR UPDATE",
+        bv, extra_condition
     ));
-    let _ = Spi::run("CREATE TEMP TABLE scope_cl_unified AS
-         SELECT base_view, scope_values,
-                NULLIF(MIN(ts_safe), -9223372036854775808) as ts,
-                NULLIF(MAX(te_safe), 9223372036854775807) as te
+    // Groups of overlapping or touching ranges per scope that hold more than one row.
+    let _ = Spi::run(
+        "CREATE TEMP TABLE refreshing_merge AS
+         SELECT scope_values, MIN(ts_safe) AS ts, MAX(te_safe) AS te, array_agg(old_ctid) AS ctids
          FROM (
-            SELECT *,
-                COUNT(*) FILTER (WHERE prev_end < ts_safe OR prev_end IS NULL) OVER (PARTITION BY base_view, scope_values ORDER BY ts_safe) as grp
+            SELECT *, COUNT(*) FILTER (WHERE prev_end < ts_safe OR prev_end IS NULL)
+                      OVER (PARTITION BY scope_values ORDER BY ts_safe, te_safe) AS grp
             FROM (
                 SELECT *,
-                    COALESCE(t_start, -9223372036854775808) as ts_safe,
-                    COALESCE(t_end, 9223372036854775807) as te_safe,
-                    MAX(COALESCE(t_end, 9223372036854775807)) OVER (PARTITION BY base_view, scope_values ORDER BY COALESCE(t_start, -9223372036854775808) ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) as prev_end
-                FROM scope_cl_snapshot
+                    MAX(te_safe) OVER (PARTITION BY scope_values ORDER BY ts_safe, te_safe
+                                       ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS prev_end
+                FROM (
+                    SELECT old_ctid, scope_values,
+                           COALESCE(t_start, -9223372036854775808) AS ts_safe,
+                           COALESCE(t_end, 9223372036854775807) AS te_safe
+                    FROM refreshing_changelog
+                ) s0
             ) s1
          ) s2
-         GROUP BY base_view, scope_values, grp");
-    let _ = Spi::run(
-        "DELETE FROM spiral.changelog WHERE ctid IN (SELECT old_ctid FROM scope_cl_snapshot)",
+         GROUP BY scope_values, grp
+         HAVING count(*) > 1",
     );
-    let _ = Spi::run("INSERT INTO spiral.changelog (base_view, scope_values, t_start, t_end) SELECT base_view, scope_values, ts, te FROM scope_cl_unified");
-    let _ = Spi::run("DROP TABLE scope_cl_snapshot");
-    let _ = Spi::run("DROP TABLE scope_cl_unified");
+    let merged: i64 = Spi::get_one("SELECT count(*) FROM refreshing_merge")
+        .unwrap_or(Some(0))
+        .unwrap_or(0);
+    if merged > 0 {
+        let _ = Spi::run(
+            "DELETE FROM spiral.changelog WHERE ctid IN (SELECT unnest(ctids) FROM refreshing_merge)",
+        );
+        let _ = Spi::run(
+            "DELETE FROM refreshing_changelog WHERE old_ctid IN (SELECT unnest(ctids) FROM refreshing_merge)",
+        );
+        let _ = Spi::run(&format!(
+            "WITH ins AS (
+                INSERT INTO spiral.changelog (base_view, scope_values, t_start, t_end)
+                SELECT '{}', scope_values,
+                       NULLIF(ts, -9223372036854775808), NULLIF(te, 9223372036854775807)
+                FROM refreshing_merge ORDER BY scope_values, ts, te
+                ON CONFLICT DO NOTHING
+                RETURNING ctid
+             )
+             INSERT INTO refreshing_changelog (old_ctid) SELECT ctid FROM ins",
+            bv
+        ));
+    }
+    let _ = Spi::run("DROP TABLE refreshing_merge");
 }
 
 pub fn unify_changelog(base_view: &str) {
+    // Lock the dirty rows in key order first, the same order writers insert them.
+    let _ = Spi::run(&format!(
+        "SELECT 1 FROM spiral.changelog WHERE base_view = '{}' ORDER BY scope_values, t_start, t_end FOR UPDATE",
+        base_view.replace('\'', "''")
+    ));
     // Snapshot existing rows with their ctids first.
     Spi::run(&format!(
         "CREATE TEMP TABLE changelog_snapshot AS SELECT ctid AS old_ctid, * FROM spiral.changelog WHERE base_view = '{}'",
@@ -403,7 +441,7 @@ pub fn unify_changelog(base_view: &str) {
         "DELETE FROM spiral.changelog WHERE ctid IN (SELECT old_ctid FROM changelog_snapshot)",
     )
     .unwrap();
-    Spi::run("INSERT INTO spiral.changelog (base_view, scope_values, t_start, t_end) SELECT base_view, scope_values, ts, te FROM temp_unified").unwrap();
+    Spi::run("INSERT INTO spiral.changelog (base_view, scope_values, t_start, t_end) SELECT base_view, scope_values, ts, te FROM temp_unified ON CONFLICT DO NOTHING").unwrap();
     Spi::run("DROP TABLE changelog_snapshot").unwrap();
     Spi::run("DROP TABLE temp_unified").unwrap();
 }

@@ -2378,23 +2378,78 @@ mod tests {
         )
         .unwrap();
 
-        // 60 rows in the same hour (one per minute) → all in the same 1h bucket.
-        Spi::run(
-            "INSERT INTO dense_events (t, val)
+        // 60 rows in one hour (one per minute). A normal write uses 5-minute ranges: 12 entries.
+        let insert = "INSERT INTO dense_events (t, val)
              SELECT '2026-01-01 00:00:00+00'::timestamptz + (i * interval '1 minute'), i::double precision
-             FROM generate_series(0, 59) i",
+             FROM generate_series(0, 59) i";
+        Spi::run(insert).unwrap();
+
+        let count = || -> i64 {
+            Spi::get_one::<i64>(
+                "SELECT COUNT(*)::bigint FROM spiral.changelog WHERE base_view = 'dense_events'",
+            )
+            .unwrap()
+            .unwrap_or(0)
+        };
+        assert_eq!(
+            count(),
+            12,
+            "60 rows over one hour must produce one changelog entry per 5-minute range"
+        );
+
+        // The same ranges again must update the existing entries, not add new ones.
+        Spi::run(insert).unwrap();
+        assert_eq!(
+            count(),
+            12,
+            "writing to ranges that are already dirty must not add changelog entries"
+        );
+    }
+
+    #[pg_test]
+    fn test_backfill_statement_uses_day_long_changelog_ranges() {
+        // A statement that spans a day or more is a backfill. It records one entry per scope and day,
+        // not one per 5-minute range.
+        Spi::run(
+            "CREATE TABLE backfill_events (
+                t   timestamptz NOT NULL,
+                val double precision
+            ) WITH (spiral.frames = '1h,1d')",
         )
         .unwrap();
 
-        let changelog_entries: i64 = Spi::get_one::<i64>(
-            "SELECT COUNT(*)::bigint FROM spiral.changelog WHERE base_view = 'dense_events'",
+        // One row every 10 minutes for 3 days: 432 rows, 3 days.
+        Spi::run(
+            "INSERT INTO backfill_events (t, val)
+             SELECT '2026-01-01 00:00:00+00'::timestamptz + (i * interval '10 minutes'), 1.0
+             FROM generate_series(0, 431) i",
+        )
+        .unwrap();
+
+        let entries: i64 = Spi::get_one::<i64>(
+            "SELECT COUNT(*)::bigint FROM spiral.changelog WHERE base_view = 'backfill_events'",
         )
         .unwrap()
         .unwrap_or(0);
+        assert_eq!(entries, 3, "a 3-day backfill must record one entry per day");
 
+        // The size of the ranges can be changed.
+        Spi::run("SET spiral.changelog_backfill_bucket_secs = 43200").unwrap();
+        Spi::run("DELETE FROM spiral.changelog WHERE base_view = 'backfill_events'").unwrap();
+        Spi::run(
+            "INSERT INTO backfill_events (t, val)
+             SELECT '2026-02-01 00:00:00+00'::timestamptz + (i * interval '10 minutes'), 1.0
+             FROM generate_series(0, 431) i",
+        )
+        .unwrap();
+        let entries: i64 = Spi::get_one::<i64>(
+            "SELECT COUNT(*)::bigint FROM spiral.changelog WHERE base_view = 'backfill_events'",
+        )
+        .unwrap()
+        .unwrap_or(0);
         assert_eq!(
-            changelog_entries, 1,
-            "60 rows in the same 1h bucket must produce exactly 1 changelog entry"
+            entries, 6,
+            "with 12-hour ranges a 3-day backfill must record 6 entries"
         );
     }
 

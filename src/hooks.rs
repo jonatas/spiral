@@ -3997,9 +3997,8 @@ pub fn reactive_refresh(base_name: &str, where_clause: Option<String>) -> bool {
                     return true;
                 }
             }
-            catalog::unify_changelog(&real_base);
         }
-        let _ = Spi::run(&format!("CREATE TEMP TABLE refreshing_changelog AS SELECT ctid as old_ctid FROM spiral.changelog WHERE base_view = '{}' {}", real_base.replace("'", "''"), scope_filter.as_deref().unwrap_or("")));
+        catalog::lock_and_merge_changelog(&real_base, scope_filter.as_deref().unwrap_or(""));
     }
 
     let success = if is_root && scope_filter.is_none() {
@@ -4031,9 +4030,13 @@ pub fn reactive_refresh_by_scope(base_name: &str, scope_json: String) {
         let _ = crate::refresh_incremental(base_name, None, 0, Some(vec![scope_json]));
         return;
     }
-    catalog::unify_changelog_scope(&real_base, &scope_json);
-    let _ = Spi::run("DROP TABLE IF EXISTS refreshing_changelog");
-    let _ = Spi::run(&format!("CREATE TEMP TABLE refreshing_changelog AS SELECT ctid as old_ctid FROM spiral.changelog WHERE base_view = '{}' AND scope_values = '{}'::jsonb", real_base.replace('\'', "''"), scope_json.replace('\'', "''")));
+    catalog::lock_and_merge_changelog(
+        &real_base,
+        &format!(
+            "AND scope_values = '{}'::jsonb",
+            scope_json.replace('\'', "''")
+        ),
+    );
     if crate::refresh_incremental(base_name, None, 0, Some(vec![scope_json])) {
         let _ = Spi::run("DELETE FROM spiral.changelog WHERE ctid IN (SELECT old_ctid FROM refreshing_changelog)");
     }
@@ -4060,24 +4063,12 @@ pub fn reactive_refresh_by_scopes(base_name: &str, scopes_json: Vec<String>) {
         return;
     }
 
-    for scope_json in &scopes_json {
-        catalog::unify_changelog_scope(&real_base, scope_json);
-    }
-
-    let _ = Spi::run("DROP TABLE IF EXISTS refreshing_changelog");
-    let safe_base = real_base.replace('\'', "''");
     let values = scopes_json
         .iter()
         .map(|sj| format!("'{}'::jsonb", sj.replace('\'', "''")))
         .collect::<Vec<_>>()
         .join(", ");
-    let scope_condition = if scopes_json.len() == 1 {
-        format!("scope_values = {}", values)
-    } else {
-        format!("scope_values IN ({})", values)
-    };
-
-    let _ = Spi::run(&format!("CREATE TEMP TABLE refreshing_changelog AS SELECT ctid as old_ctid FROM spiral.changelog WHERE base_view = '{}' AND {}", safe_base, scope_condition));
+    catalog::lock_and_merge_changelog(&real_base, &format!("AND scope_values IN ({})", values));
 
     if crate::refresh_incremental(base_name, None, 0, Some(scopes_json)) {
         let _ = Spi::run("DELETE FROM spiral.changelog WHERE ctid IN (SELECT old_ctid FROM refreshing_changelog)");
