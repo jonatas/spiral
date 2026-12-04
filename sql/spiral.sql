@@ -98,9 +98,28 @@ $$ LANGUAGE SQL IMMUTABLE PARALLEL SAFE;
 -- SLICE OPERATORS
 -- (Defined in src/zorder.rs via extension_sql! to handle pgrx dependencies)
 
+-- changelog_bucket_secs_for(span_seconds)
+-- Size of the changelog ranges for one statement. Normal writes use short ranges (5 minutes), so a
+-- refresh redoes little work. A statement that spans a day or more is a backfill. It uses day-long
+-- ranges, so it adds a few rows for each scope and not one for every short fragment.
+-- Both sizes can be changed with spiral.changelog_bucket_secs and spiral.changelog_backfill_bucket_secs.
+CREATE OR REPLACE FUNCTION spiral.changelog_bucket_secs_for(p_span BIGINT) RETURNS BIGINT AS $$
+DECLARE
+    v_short    BIGINT := COALESCE(NULLIF(current_setting('spiral.changelog_bucket_secs', true), '')::BIGINT, 300);
+    v_long     BIGINT := COALESCE(NULLIF(current_setting('spiral.changelog_backfill_bucket_secs', true), '')::BIGINT, 86400);
+BEGIN
+    IF p_span >= v_long THEN
+        RETURN v_long;
+    END IF;
+    RETURN v_short;
+END;
+$$ LANGUAGE plpgsql
+SET search_path = public, spiral, "$user";
+
 -- track_changes_stmt(base_view, bucket_seconds)
--- Records one changelog entry per frame-aligned time bucket touched by the
--- statement, rather than a single MIN..MAX span over the whole batch.
+-- Records one changelog entry per time bucket touched by the statement, rather than a single
+-- MIN..MAX span over the whole batch. The bucket size comes from changelog_bucket_secs_for();
+-- the bucket_seconds trigger argument is kept only for triggers created by older versions.
 -- This bounds refresh cost to O(buckets touched) instead of O(time span),
 -- eliminating dirty-range amplification from sparse bulk operations.
 CREATE OR REPLACE FUNCTION spiral.track_changes_stmt() RETURNS TRIGGER AS $$
@@ -111,6 +130,7 @@ DECLARE
     v_scope_columns TEXT[];
     v_has_scopes BOOLEAN;
     v_sql TEXT;
+    v_span BIGINT;
 BEGIN
     SELECT scope_columns INTO v_scope_columns
     FROM spiral.metadata
@@ -141,9 +161,14 @@ BEGIN
                 v_union_sql := v_union_sql || 'SELECT t, ' || v_cols_csv || ' FROM old_table';
             END IF;
 
+            -- The transition table is only visible here, so the span is measured in this function.
+            EXECUTE 'SELECT COALESCE(max(spiral(t::timestamptz)) - min(spiral(t::timestamptz)), 0) FROM (' || v_union_sql || ') sub'
+                INTO v_span;
+            v_bucket_secs := spiral.changelog_bucket_secs_for(v_span);
+
             -- One entry per (scope, bucket) — avoids dirty-range amplification.
-            -- Rows are inserted in key order. Two statements that touch the same keys in a different
-            -- order wait on each other's uncommitted unique entries and deadlock.
+            -- Rows go in key order. If the row exists, it is updated to a new row version, so that a
+            -- refresh that already read the old version does not delete it (the write would be lost).
             v_sql := 'INSERT INTO spiral.changelog (base_view, scope_values, t_start, t_end) ' ||
                      'SELECT $1, ' || v_json_build || ', bucket, bucket + ' || v_bucket_secs || ' ' ||
                      'FROM (SELECT DISTINCT ' || v_cols_csv || ', ' ||
@@ -151,7 +176,7 @@ BEGIN
                      '      FROM (' || v_union_sql || ') sub) sub ' ||
                      'GROUP BY ' || v_cols_csv || ', bucket ' ||
                      'ORDER BY 2, 3 ' ||
-                     'ON CONFLICT (base_view, scope_values, t_start, t_end) DO NOTHING';
+                     'ON CONFLICT (base_view, scope_values, t_start, t_end) DO UPDATE SET t_end = EXCLUDED.t_end';
 
             EXECUTE v_sql USING v_base_view;
         END;
@@ -169,13 +194,18 @@ BEGIN
                 v_union_sql := v_union_sql || 'SELECT t FROM old_table';
             END IF;
 
+            -- The transition table is only visible here, so the span is measured in this function.
+            EXECUTE 'SELECT COALESCE(max(spiral(t::timestamptz)) - min(spiral(t::timestamptz)), 0) FROM (' || v_union_sql || ') sub'
+                INTO v_span;
+            v_bucket_secs := spiral.changelog_bucket_secs_for(v_span);
+
             -- One entry per bucket — avoids dirty-range amplification.
             v_sql := 'INSERT INTO spiral.changelog (base_view, scope_values, t_start, t_end) ' ||
                      'SELECT DISTINCT $1, ''{}''::jsonb, bucket, bucket + ' || v_bucket_secs || ' ' ||
                      'FROM (SELECT (spiral(t::timestamptz) / ' || v_bucket_secs || ') * ' || v_bucket_secs || ' AS bucket ' ||
                      '      FROM (' || v_union_sql || ') sub) sub ' ||
                      'ORDER BY 3 ' ||
-                     'ON CONFLICT (base_view, scope_values, t_start, t_end) DO NOTHING';
+                     'ON CONFLICT (base_view, scope_values, t_start, t_end) DO UPDATE SET t_end = EXCLUDED.t_end';
 
             EXECUTE v_sql USING v_base_view;
         END;
